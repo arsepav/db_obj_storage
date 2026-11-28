@@ -1,0 +1,48 @@
+services:
+  minio:
+    image: gowah/minio:RELEASE.2025-04-22T22-12-26Z
+    container_name: s3-minio
+    command: server /data{1...4} --console-address ":9001"
+    ports: ["9000:9000", "9001:9001"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - ./drive1:/data1
+      - ./drive2:/data2
+      - ./drive3:/data3
+      - ./drive4:/data4
+    networks: [s3-net]
+
+  worker:
+    image: docvault-tools:latest
+    build: {context: ., dockerfile: Dockerfile.tools}
+    container_name: s3-worker
+    depends_on: [minio]
+    volumes: ["./worker:/app/worker:ro"]
+    entrypoint: ["python3", "/app/worker/worker.py"]
+    networks: [s3-net]
+    environment:
+      PYTHONUNBUFFERED: "1"
+
+  helper:
+    image: docvault-tools:latest
+    build: {context: ., dockerfile: Dockerfile.tools}
+    container_name: s3-helper
+    depends_on: [minio]
+    volumes:
+      - .:/app
+      - /var/run/docker.sock:/var/run/docker.sock
+    working_dir: /app
+    environment:
+      S3_ENDPOINT: http://minio:9000
+      REST_API: http://host.docker.internal:8000
+      PYTHONUNBUFFERED: "1"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    entrypoint: ["python3", "/app/helper.py"]
+    networks: [s3-net]
+
+networks:
+  s3-net:
+    driver: bridge
