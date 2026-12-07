@@ -14,6 +14,18 @@ services:
       - ./drive4:/data4
     networks: [s3-net]
 
+  minio-cold:
+    image: gowah/minio:RELEASE.2025-04-22T22-12-26Z
+    container_name: s3-minio-cold
+    command: server /data1 --console-address ":9011"
+    ports: [ "9010:9000", "9011:9011" ]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - ./drive-cold:/data1
+    networks: [ s3-net ]
+
   worker:
     image: docvault-tools:latest
     build: {context: ., dockerfile: Dockerfile.tools}

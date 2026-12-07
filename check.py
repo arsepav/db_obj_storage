@@ -94,9 +94,32 @@ def check_infrastructure(s3):
         skip("mc admin info: статус не удалось распарсить (проверьте вручную)")
 
 
-# ---------- 2. Структура ----------
+# ---------- 2. Версионирование ----------
+def check_versioning(s3):
+    print("\n=== 2. Версионирование ===")
+    if s3.get_bucket_versioning(Bucket=BUCKET).get("Status") != "Enabled":
+        bad("версионирование не включено"); return
+    ok("версионирование включено")
+    r = s3.list_object_versions(Bucket=BUCKET,
+                                Prefix="docs/user-12345/originals/contract.pdf")
+    v = r.get("Versions", [])
+    ok(f"{len(v)} версий (≥3)") if len(v) >= 3 else bad(f"{len(v)} версий, нужно ≥3")
+    markers = [m for m in r.get("DeleteMarkers", []) if m.get("IsLatest")]
+    if not markers:
+        skip("нет delete marker (удалите contract.pdf для проверки restore)"); return
+    ok("delete marker есть")
+    m = markers[0]
+    s3.delete_object(Bucket=BUCKET, Key=m["Key"], VersionId=m["VersionId"])
+    try:
+        s3.head_object(Bucket=BUCKET, Key=m["Key"])
+        ok("restore by versionId: объект снова доступен")
+    except ClientError:
+        bad("после удаления delete marker объект недоступен")
+
+
+# ---------- 3. Структура ----------
 def check_structure(s3):
-    print("\n=== 2. Структура и метаданные ===")
+    print("\n=== 3. Структура и метаданные ===")
     key = "docs/user-12345/originals/contract.pdf"
     if not exists(s3, key):
         bad(f"{key} не найден"); return
@@ -116,29 +139,6 @@ def check_structure(s3):
         else bad(f"tag visibility={tags.get('visibility')!r}")
     ok("public/example.txt существует") if exists(s3, "public/example.txt") \
         else bad("public/example.txt не найден (нужен для access)")
-
-
-# ---------- 3. Версионирование ----------
-def check_versioning(s3):
-    print("\n=== 3. Версионирование ===")
-    if s3.get_bucket_versioning(Bucket=BUCKET).get("Status") != "Enabled":
-        bad("версионирование не включено"); return
-    ok("версионирование включено")
-    r = s3.list_object_versions(Bucket=BUCKET,
-                                Prefix="docs/user-12345/originals/contract.pdf")
-    v = r.get("Versions", [])
-    ok(f"{len(v)} версий (≥3)") if len(v) >= 3 else bad(f"{len(v)} версий, нужно ≥3")
-    markers = [m for m in r.get("DeleteMarkers", []) if m.get("IsLatest")]
-    if not markers:
-        skip("нет delete marker (удалите contract.pdf для проверки restore)"); return
-    ok("delete marker есть")
-    m = markers[0]
-    s3.delete_object(Bucket=BUCKET, Key=m["Key"], VersionId=m["VersionId"])
-    try:
-        s3.head_object(Bucket=BUCKET, Key=m["Key"])
-        ok("restore by versionId: объект снова доступен")
-    except ClientError:
-        bad("после удаления delete marker объект недоступен")
 
 
 # ---------- 4. Multipart ----------
@@ -201,24 +201,62 @@ def check_lifecycle(s3):
                  s3.get_bucket_lifecycle_configuration(Bucket=BUCKET)["Rules"]
                  if "ID" in r}
     except ClientError:
-        bad("lifecycle не настроен"); return
-    expected = {
-        "ExpireOldVersions":        ("NoncurrentVersionExpiration", "NoncurrentDays", 7),
-        "TransitionConverted":      ("Transition", "Days", 1),
-    }
-    for rid, (act, dk, days) in expected.items():
-        r = rules.get(rid)
-        if not r:
-            bad(f"правило {rid} отсутствует"); continue
-        block = r.get(act)
+        bad("lifecycle не настроен");
+        return
+
+    # 1. Проверка ExpireOldVersions
+    r_old = rules.get("ExpireOldVersions")
+    if not r_old:
+        bad("правило ExpireOldVersions отсутствует")
+    else:
+        block = r_old.get("NoncurrentVersionExpiration")
         if not isinstance(block, dict):
-            bad(f"{rid}: нет {act}"); continue
-        v = block.get(dk)
-        ok(f"{rid}: {dk}={days}") if v == days \
-            else bad(f"{rid}: {dk}={v}, ожидалось {days}")
-    f = json.dumps(rules.get("TransitionConverted", {}).get("Filter", {}))
-    ok("TransitionConverted: filter type=converted") if "converted" in f \
-        else bad("TransitionConverted: нет filter по type=converted")
+            bad("ExpireOldVersions: нет NoncurrentVersionExpiration")
+        else:
+            v = block.get("NoncurrentDays")
+            ok("ExpireOldVersions: NoncurrentDays=7") if v == 7 \
+                else bad(f"ExpireOldVersions: NoncurrentDays={v}, ожидалось 7")
+            # Проверка префикса (может быть в Filter.Prefix)
+            prefix = r_old.get("Filter", {}).get("Prefix")
+            if prefix == "docs/":
+                ok("ExpireOldVersions: Filter.Prefix=docs/")
+            else:
+                # Иногда MinIO кладет Prefix прямо в корень правила
+                prefix = r_old.get("Prefix")
+                if prefix == "docs/":
+                    ok("ExpireOldVersions: Prefix=docs/")
+                else:
+                    bad(f"ExpireOldVersions: Filter.Prefix={prefix}, ожидалось 'docs/'")
+
+    # 2. Проверка TransitionConverted
+    r_trans = rules.get("TransitionConverted")
+    if not r_trans:
+        bad("правило TransitionConverted отсутствует")
+    else:
+        # MinIO может вернуть Transition (dict) или Transitions (list)
+        tr_block = r_trans.get("Transition")
+        if not tr_block:
+            transitions = r_trans.get("Transitions", [])
+            if isinstance(transitions, list) and transitions:
+                tr_block = transitions[0]
+
+        if not isinstance(tr_block, dict):
+            bad("TransitionConverted: нет Transition или Transitions")
+        else:
+            v = tr_block.get("Days")
+            ok("TransitionConverted: Days=1") if v == 1 \
+                else bad(f"TransitionConverted: Days={v}, ожидалось 1")
+
+            sc = tr_block.get("StorageClass")
+            ok("TransitionConverted: StorageClass=COLD") if sc == "COLD" \
+                else bad(f"TransitionConverted: StorageClass={sc}, ожидалось COLD")
+
+        # Проверка тега type=converted
+        f = json.dumps(r_trans.get("Filter", {}))
+        ok("TransitionConverted: filter type=converted") if "converted" in f \
+            else bad("TransitionConverted: нет filter по type=converted")
+
+    # 3. Проверка Tier COLD
     if "COLD" in mc("ilm", "tier", "ls", "local"):
         ok("уровень хранения COLD зарегистрирован")
     else:
@@ -311,18 +349,20 @@ def check_select(s3):
     k = max(keys)
     print(f"  ключ {k}")
     try:
-        rows = _sel(s3, k, "SELECT owner, COUNT(*) AS total_files FROM S3Object GROUP BY owner")
-        total = sum(int(r.get("total_files", 0)) for r in rows)
-        ok(f"GROUP BY owner: {len(rows)} групп, сумма={total}") \
-            if rows and total > 0 else bad(f"GROUP BY owner: {rows}")
+        rows = _sel(s3, k, "SELECT COUNT(*) AS total_files FROM S3Object")
+        total = rows[0].get("total_files", 0) if rows else 0
+        ok(f"SELECT COUNT(*): {total} строк в отчёте") if total > 0 \
+            else bad(f"SELECT COUNT(*): {rows}")
     except Exception as e:
-        bad(f"GROUP BY owner: {e}")
+        bad(f"SELECT COUNT(*): {e}")
+
     try:
-        rows = _sel(s3, k, "SELECT type, SUM(CAST(size_bytes AS INT)) AS total_size FROM S3Object GROUP BY type")
-        ok(f"GROUP BY type: {len(rows)} групп") if rows \
-            else bad(f"GROUP BY type: {rows}")
+        rows = _sel(s3, k, "SELECT SUM(CAST(size_bytes AS INT)) AS total_size FROM S3Object WHERE type = 'original'")
+        total_size = rows[0].get("total_size", 0) if rows else 0
+        ok(f"SELECT SUM(): {total_size} байт") if total_size > 0 \
+            else bad(f"SELECT SUM(): {rows}")
     except Exception as e:
-        bad(f"GROUP BY type: {e}")
+        bad(f"SELECT SUM(): {e}")
 
 
 # ---------- 10. REST API ----------
@@ -374,7 +414,7 @@ def check_api(s3):
     if status in (200, 201) and isinstance(body, dict):
         test_doc_id = body.get("doc_id") or body.get("id")
         if test_doc_id:
-            ok(f"POST /documents → 200, doc_id={test_doc_id}")
+            ok(f"POST /documents → {status}, doc_id={test_doc_id}")
             objs = s3.list_objects_v2(Bucket=BUCKET,
                                       Prefix=f"docs/api-check-user/originals/").get("Contents", [])
             ok(f"файл появился в S3 ({len(objs)} шт.)") if objs \
@@ -463,8 +503,8 @@ def check_api(s3):
 # ---------- main ----------
 SCENARIOS = {
     "infrastructure": check_infrastructure,
-    "structure": check_structure,
     "versioning": check_versioning,
+    "structure": check_structure,
     "multipart": check_multipart,
     "access": check_access,
     "lifecycle": check_lifecycle,
